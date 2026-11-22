@@ -266,20 +266,13 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
     }
 }
 static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_broadcast(&nq_cv); }
-static pthread_mutex_t g_flat_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic int g_prepare_done;
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count(); j->submitted=guest_ns();
-    // Run one-time prepare under g_sub_mu so concurrent submits contend on g_sub_mu until prepare completes, then flatten under g_flat_mu without waiting on nq_worker's replay.
-    if(!atomic_load_explicit(&g_prepare_done,memory_order_acquire)) {
-        dm_host_mutex_lock(&g_sub_mu); void *pp=objc_autoreleasePoolPush();
-        if(!atomic_load_explicit(&g_prepare_done,memory_order_relaxed)) { dm_host_work++; mtl_prepare(); dm_host_work--; atomic_store_explicit(&g_prepare_done,1,memory_order_release); }
-        objc_autoreleasePoolPop(pp); pthread_mutex_unlock(&g_sub_mu);
-    }
-    dm_host_mutex_lock(&g_flat_mu); void *pool=objc_autoreleasePoolPush(); nq_cost cost=nq_cost_begin();
+    // Serialize command flattening with nq_worker's replay on g_sub_mu (no scheduler lock while copying descriptors or resolving shader libraries) so the game thread cannot queue frames ahead of replay and add input lag.
+    dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
     for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
-    nq_cost_end(cost); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_flat_mu);
+    nq_cost_end(cost); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
     int waits=0; for(nq_node *node=j->first;node;node=node->next) waits|=node->kind==NQ_EVENT || node->kind==NQ_SYNC;
     nvn_cap_queue(q->serial,waits);
     pthread_mutex_lock(&nq_mu);
